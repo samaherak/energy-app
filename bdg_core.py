@@ -19,6 +19,7 @@ import numpy as np
 import pandas as pd
 import joblib
 import sys
+from sklearn.ensemble import IsolationForest
 import matplotlib
 if "ipykernel" not in sys.modules:   # on a server: no screen
     matplotlib.use("Agg")
@@ -424,6 +425,361 @@ def write_batch_template(n=5):
     df.sample(min(n, len(df)), random_state=0)[["building_id"] + INPUT_COLS] \
         .to_csv(TEMPLATE_PATH, index=False)
     return TEMPLATE_PATH
+
+
+# ----------------------------------------------------------------------------
+# University analysis: filter, anomalies, seasonal patterns, recommendations,
+# carbon footprint
+# ----------------------------------------------------------------------------
+UNIVERSITY_SUB_USES = [
+    "Classroom", "College Classroom", "Laboratory", "Library", "Dormitory",
+    "Student Center", "Academic", "College Laboratory", "K-12 School", "School",
+    "Education",
+]
+ELEC_COLS = [f"electricity_{mo}" for mo in MONTHS]
+ANOMALY_FEATURES = ELEC_COLS + ["source_eui_est"]
+ANOMALY_COLOR = "#d62728"
+SEASON_LABELS = ["Jan", "Apr", "Jul", "Oct"]
+SEASONAL_TYPES = [
+    "Classroom", "College Classroom", "College Laboratory", "Laboratory",
+    "Library", "Dormitory",
+]
+LINE_COLORS = ["#257de0", "#f47230", "#00b894", "#f2a600", "#8e5bd9", "#d6457a"]
+
+CO2_KG_PER_KWH = 0.475      # grid emission factor
+COST_SAR_PER_KWH = 0.18     # Saudi riyals per kWh
+SAVINGS_PER_ISSUE = 8       # assumed saving (%) for each detected problem
+MAX_SAVINGS = 30            # upper limit of the assumed saving (%)
+
+
+def _to_number(value):
+    """Converts one value to float; anything that is not a number becomes NaN."""
+    return float(pd.to_numeric(value, errors="coerce"))
+
+
+def _positive_numbers(df, cols):
+    """Numeric copy of df[cols] where missing, zero and negative values are NaN
+    (a zero meter reading in this dataset means there is no usable data)."""
+    num = df[cols].apply(pd.to_numeric, errors="coerce")
+    return num.where(num > 0)
+
+
+def _empty_figure(message):
+    """A small figure that only shows a message, for selections with no data."""
+    fig, ax = plt.subplots(figsize=(7, 2))
+    ax.axis("off")
+    ax.text(0.5, 0.5, message, ha="center", va="center", color=INK_2)
+    return _finish(fig)
+
+
+def get_university_buildings(df):
+    """
+    Returns a copy of the rows that are university / education buildings:
+    primaryspaceusage is "Education", or sub_primaryspaceusage is one of
+    UNIVERSITY_SUB_USES. Spaces around category names are ignored.
+    """
+    primary = df["primaryspaceusage"].astype(str).str.strip()
+    sub = df["sub_primaryspaceusage"].astype(str).str.strip()
+    out = df[(primary == "Education") | sub.isin(UNIVERSITY_SUB_USES)].copy()
+    out["sub_primaryspaceusage"] = out["sub_primaryspaceusage"].astype(str).str.strip()
+    return out
+
+
+def median_eui_by_type(df):
+    """Median source EUI (positive values only) for each sub_primaryspaceusage."""
+    eui = _positive_numbers(df, ["source_eui_est"])["source_eui_est"]
+    return eui.groupby(df["sub_primaryspaceusage"]).median()
+
+
+def _anomaly_reasons(u):
+    """
+    A text reason for every anomalous row of `u`: each feature is compared with
+    the median of buildings of the same sub-use.
+    """
+    values = _positive_numbers(u, ANOMALY_FEATURES)
+    medians = values.groupby(u["sub_primaryspaceusage"]).transform("median")
+    ratios = values / medians
+    names = {
+        "electricity_jan": "كهرباء يناير",
+        "electricity_april": "كهرباء أبريل",
+        "electricity_july": "كهرباء يوليو",
+        "electricity_oct": "كهرباء أكتوبر",
+        "source_eui_est": "كثافة الطاقة EUI",
+    }
+    reasons = pd.Series("", index=u.index, dtype=object)
+    for i in u.index[u["anomaly_label"] == "Anomaly"]:
+        r = ratios.loc[i].dropna()
+        parts = []
+        for col in r[r >= 2].sort_values(ascending=False).index[:3]:
+            parts.append(f"{names[col]} أعلى {r[col]:.1f} مرة من وسيط نوعه")
+        for col in r[r <= 0.5].sort_values().index[:2]:
+            parts.append(f"{names[col]} يساوي {r[col]:.0%} فقط من وسيط نوعه")
+        jan, july = values.at[i, "electricity_jan"], values.at[i, "electricity_july"]
+        if july > jan * 1.5:
+            parts.append("قفزة كبيرة في الصيف مقارنة بالشتاء")
+        elif jan > july * 1.5:
+            parts.append("قفزة كبيرة في الشتاء مقارنة بالصيف")
+        if values.loc[i, ELEC_COLS].isna().any():
+            parts.append("بعض قراءات الكهرباء مفقودة أو صفرية")
+        reasons[i] = "؛ ".join(parts) or "تركيبة غير معتادة من القيم مقارنة ببقية المباني"
+    return reasons
+
+
+def detect_anomalies(df, contamination=0.05, random_state=42):
+    """
+    Trains an IsolationForest on the university buildings in `df` and returns
+    those buildings with three new columns:
+      anomaly_score  : higher means more unusual (NaN if the building was not scored)
+      anomaly_label  : "Normal" or "Anomaly"
+      anomaly_reason : text explanation for anomalies, empty otherwise
+
+    Missing or zero values are filled with the median of the same sub-use (then
+    the overall median). Buildings with no electricity reading at all are not
+    scored. Features are log-transformed so very large buildings do not dominate.
+    `contamination` is the share of buildings flagged as anomalies.
+    """
+    u = get_university_buildings(df)
+    u["anomaly_score"] = np.nan
+    u["anomaly_label"] = "Normal"
+    u["anomaly_reason"] = ""
+
+    values = _positive_numbers(u, ANOMALY_FEATURES)
+    scorable = values[ELEC_COLS].notna().any(axis=1)
+    if scorable.sum() < 10:          # too few buildings to learn what is normal
+        return u
+
+    x = values[scorable]
+    by_type = x.groupby(u.loc[scorable, "sub_primaryspaceusage"]).transform("median")
+    x = x.fillna(by_type).fillna(x.median()).fillna(0.0)
+    x = np.log1p(x)
+
+    model = IsolationForest(n_estimators=200, contamination=contamination,
+                            random_state=random_state)
+    labels = model.fit_predict(x)
+    u.loc[scorable, "anomaly_score"] = -model.score_samples(x)
+    u.loc[scorable, "anomaly_label"] = np.where(labels == -1, "Anomaly", "Normal")
+    u["anomaly_reason"] = _anomaly_reasons(u)
+    return u
+
+
+def fig_anomaly_scatter(df):
+    """
+    Scatter of July against January electricity (log scales), blue = Normal and
+    red = Anomaly. Runs detect_anomalies first if `df` has no anomaly labels.
+    Only buildings with a positive reading in both months can be drawn.
+    """
+    d = df if "anomaly_label" in df.columns else detect_anomalies(df)
+    xy = _positive_numbers(d, ["electricity_jan", "electricity_july"])
+    ok = xy.notna().all(axis=1)
+    if not ok.any():
+        return _empty_figure("No buildings with January and July electricity data")
+    xy, labels = xy[ok], d.loc[ok, "anomaly_label"]
+
+    fig, ax = plt.subplots(figsize=(7.5, 5))
+    for name, color, size in [("Normal", EFF_COLOR, 28), ("Anomaly", ANOMALY_COLOR, 55)]:
+        s = xy[labels == name]
+        ax.scatter(s["electricity_jan"], s["electricity_july"], s=size, color=color,
+                   alpha=0.75, edgecolor="white", linewidth=0.5,
+                   label=f"{name} ({len(s)})")
+    lo, hi = xy.min().min() * 0.8, xy.max().max() * 1.25
+    line = np.array([lo, hi])
+    ax.plot(line, line, color=INK_2, linewidth=1, linestyle="--", label="July = January")
+    ax.set_xscale("log")
+    ax.set_yscale("log")
+    ax.set_xlim(lo, hi)
+    ax.set_ylim(lo, hi)
+    ax.set_xlabel("January electricity (average kWh per day, log scale)")
+    ax.set_ylabel("July electricity (average kWh per day, log scale)")
+    ax.set_title("Anomaly detection: university buildings")
+    ax.legend(loc="upper left")
+    return _finish(fig)
+
+
+def seasonal_stats(df, per_area=True):
+    """
+    Median and IQR of electricity use for every university sub-use and season.
+    With per_area=True the unit is kWh per day per 1,000 sq ft (fair between
+    building sizes); otherwise kWh per day. Returns one row per (type, season)
+    with columns: sub_primaryspaceusage, season, n, median, q1, q3, iqr.
+    """
+    u = get_university_buildings(df)
+    values = _positive_numbers(u, ELEC_COLS)
+    if per_area:
+        area = _positive_numbers(u, ["sqft"])["sqft"]
+        values = values.div(area / 1000, axis=0)
+    rows = []
+    for sub, group in values.groupby(u["sub_primaryspaceusage"]):
+        for col, season in zip(ELEC_COLS, SEASON_LABELS):
+            v = group[col].dropna()
+            if v.empty:
+                continue
+            q1, med, q3 = v.quantile([0.25, 0.5, 0.75])
+            rows.append({"sub_primaryspaceusage": sub, "season": season, "n": len(v),
+                         "median": med, "q1": q1, "q3": q3, "iqr": q3 - q1})
+    return pd.DataFrame(rows, columns=["sub_primaryspaceusage", "season", "n",
+                                       "median", "q1", "q3", "iqr"])
+
+
+def _main_types(stats, min_buildings=3, limit=6):
+    """The sub-uses worth plotting: the preferred list when it has enough data,
+    topped up with the most common other types if fewer than two qualify."""
+    counts = stats.groupby("sub_primaryspaceusage")["n"].min()
+    complete = stats.groupby("sub_primaryspaceusage")["season"].count() == 4
+    counts = counts[complete & (counts >= min_buildings)]
+    chosen = [t for t in SEASONAL_TYPES if t in counts.index]
+    if len(chosen) < 2:
+        others = counts.drop(chosen).sort_values(ascending=False).index
+        chosen += list(others[:4 - len(chosen)])
+    return chosen[:limit]
+
+
+def fig_seasonal_patterns(df):
+    """Line chart of median electricity use per season for the main university
+    building types (kWh per day per 1,000 sq ft)."""
+    stats = seasonal_stats(df)
+    types = _main_types(stats)
+    if not types:
+        return _empty_figure("Not enough electricity data for seasonal patterns")
+    fig, ax = plt.subplots(figsize=(8.5, 4.2))
+    for sub, color in zip(types, LINE_COLORS):
+        s = (stats[stats["sub_primaryspaceusage"] == sub]
+             .set_index("season").reindex(SEASON_LABELS))
+        ax.plot(SEASON_LABELS, s["median"].to_numpy(), color=color, linewidth=2,
+                marker="o", markersize=6, label=f"{sub} (n={int(s['n'].max())})")
+    ax.set_ylim(bottom=0)
+    ax.set_ylabel("Median kWh per day per 1,000 sq ft")
+    ax.set_title("Seasonal electricity patterns by building type")
+    ax.legend(loc="upper left", bbox_to_anchor=(1.0, 1.0))
+    return _finish(fig)
+
+
+def seasonal_insights(df):
+    """
+    Arabic markdown text, computed from the data, saying which building types use
+    more electricity in July (likely cooling) and which in January (likely
+    heating or winter activity).
+    """
+    stats = seasonal_stats(df)
+    types = _main_types(stats)
+    if not types:
+        return "لا توجد بيانات كافية لتحليل الأنماط الموسمية."
+    table = (stats[stats["sub_primaryspaceusage"].isin(types)]
+             .pivot(index="sub_primaryspaceusage", columns="season", values="median"))
+    change = (table["Jul"] / table["Jan"] - 1).sort_values(ascending=False)
+
+    lines = [
+        f"- **الأعلى استهلاكاً في الصيف:** {table['Jul'].idxmax()} "
+        f"({table['Jul'].max():.1f} kWh يومياً لكل 1000 قدم²).",
+        f"- **الأعلى استهلاكاً في الشتاء:** {table['Jan'].idxmax()} "
+        f"({table['Jan'].max():.1f} kWh يومياً لكل 1000 قدم²).",
+    ]
+    for sub, c in change.items():
+        if c > 0.10:
+            lines.append(f"- **{sub}:** يوليو أعلى من يناير بنسبة {c:.0%}، "
+                         "والتفسير المرجح هو التكييف.")
+        elif c < -0.10:
+            lines.append(f"- **{sub}:** يوليو أقل من يناير بنسبة {-c:.0%}، "
+                         "وقد يعود ذلك إلى التدفئة الكهربائية أو العطلة الصيفية.")
+        else:
+            lines.append(f"- **{sub}:** استهلاك متقارب بين الصيف والشتاء "
+                         f"(الفرق {c:+.0%}).")
+    lines.append("\n*هذه تفسيرات محتملة، فالبيانات لا تقيس التكييف أو التدفئة "
+                 "بشكل منفصل. كما أن القراءات تمثل الأسبوع الأول من كل شهر فقط.*")
+    return "\n".join(lines)
+
+
+def estimate_savings_pct(n_issues):
+    """Assumed saving in percent: SAVINGS_PER_ISSUE for each problem, capped at
+    MAX_SAVINGS. This is a rule of thumb, not a measured result."""
+    return min(n_issues * SAVINGS_PER_ISSUE, MAX_SAVINGS)
+
+
+def generate_recommendations(row, median_eui_by_type):
+    """
+    Practical recommendations (list of Arabic strings) for one building.
+    row                : a Series or dict with the meter columns, source_eui_est,
+                         sub_primaryspaceusage and optionally anomaly_label
+    median_eui_by_type : Series / dict {sub-use: median EUI}, or a single number
+    The last item of the list is the estimated saving.
+    """
+    jan = _to_number(row.get("electricity_jan"))
+    july = _to_number(row.get("electricity_july"))
+    eui = _to_number(row.get("source_eui_est"))
+    if np.isscalar(median_eui_by_type):
+        median = _to_number(median_eui_by_type)
+    else:
+        median = _to_number(median_eui_by_type.get(row.get("sub_primaryspaceusage"), np.nan))
+
+    issues = []
+    if jan > 0 and july > 0:          # a zero or missing month is a data gap
+        if july > jan * 1.5:
+            issues.append("⚡ استهلاك الصيف مرتفع جداً - افحص أنظمة التكييف")
+        if jan > july * 1.5:
+            issues.append("❄️ استهلاك الشتاء مرتفع - راجع العزل الحراري")
+    if median > 0 and eui > median * 1.3:
+        issues.append("💡 استهلاك أعلى من المتوسط بنسبة 30% - أولوية للتدخل "
+                      f"(الفعلي أعلى من وسيط نوعه بنسبة {eui / median - 1:.0%})")
+    if row.get("anomaly_label") == "Anomaly":
+        issues.append("🚨 استهلاك شاذ - يحتاج فحص فوري للأجهزة")
+
+    if not issues:
+        if not (jan > 0 or july > 0 or eui > 0):
+            return ["ℹ️ لا توجد بيانات استهلاك كافية لإصدار توصيات"]
+        return ["✅ لم تُكتشف مشاكل بهذه القواعد - استمر في المراقبة الدورية",
+                "📉 التوفير المتوقع: 0%"]
+    return issues + [f"📉 التوفير المتوقع (تقديري): {estimate_savings_pct(len(issues))}% "
+                     f"بناءً على عدد المشاكل المكتشفة ({len(issues)})"]
+
+
+def get_anomaly_table(df):
+    """
+    Table of the anomalous university buildings, most unusual first, with the
+    reason, the recommendations and the estimated saving (%).
+    """
+    d = df if "anomaly_label" in df.columns else detect_anomalies(df)
+    medians = median_eui_by_type(d)
+    bad = d[d["anomaly_label"] == "Anomaly"].sort_values("anomaly_score", ascending=False)
+    cols = ["building_id", "site", "sub_primaryspaceusage", "source_eui_est",
+            "electricity_jan", "electricity_july", "anomaly_score", "anomaly_reason"]
+    out = bad[[c for c in cols if c in bad.columns]].copy()
+    recs, savings = [], []
+    for _, row in bad.iterrows():
+        items = generate_recommendations(row, medians)
+        found = [t for t in items if not t.startswith("📉")]
+        recs.append(" | ".join(found))
+        savings.append(estimate_savings_pct(len(found)))
+    out["recommendations"] = recs
+    out["estimated_savings_pct"] = savings
+    return out.reset_index(drop=True)
+
+
+def calculate_carbon_and_cost(row):
+    """
+    Yearly energy, CO2 and cost for one building (Series or dict).
+
+      annual_kwh      = source_eui_est * sqft
+      annual_co2_tons = annual_kwh * 0.475 / 1000
+      annual_cost_sar = annual_kwh * 0.18
+
+    source_eui_est is SOURCE energy (electricity x 2.8 + gas x 1.05 + solar), so
+    these figures are higher than the metered electricity. For comparison,
+    metered_electricity_kwh (mean of the four monthly daily readings x 365) and
+    its CO2 and cost are returned too. Unavailable values are NaN.
+    """
+    eui = _to_number(row.get("source_eui_est"))
+    sqft = _to_number(row.get("sqft"))
+    annual = eui * sqft if eui > 0 and sqft > 0 else np.nan
+    daily = [_to_number(row.get(c)) for c in ELEC_COLS]
+    daily = [v for v in daily if v > 0]
+    metered = float(np.mean(daily)) * 365 if daily else np.nan
+    return {
+        "annual_kwh": annual,
+        "annual_co2_tons": annual * CO2_KG_PER_KWH / 1000,
+        "annual_cost_sar": annual * COST_SAR_PER_KWH,
+        "metered_electricity_kwh": metered,
+        "metered_co2_tons": metered * CO2_KG_PER_KWH / 1000,
+        "metered_cost_sar": metered * COST_SAR_PER_KWH,
+    }
 
 
 # ----------------------------------------------------------------------------
