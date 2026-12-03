@@ -33,6 +33,18 @@ def get_buildings():
     return core.load_buildings().copy()
 
 
+@st.cache_data(show_spinner="Detecting anomalies…")
+def get_university(data):
+    """University buildings with anomaly labels (model trained on all of them,
+    so a building keeps the same label whatever filter is chosen)."""
+    return core.detect_anomalies(data)
+
+
+def show_recommendations(row, medians):
+    """Writes the recommendations of one building as a list."""
+    st.markdown("\n".join(f"- {t}" for t in core.generate_recommendations(row, medians)))
+
+
 try:
     bundle = get_bundle()
     df = get_buildings()
@@ -44,6 +56,8 @@ except Exception as e:  # most often: missing file or library version mismatch
     )
     st.stop()
 
+uni = get_university(df)
+uni_medians = core.median_eui_by_type(uni)
 cats = bundle["prep"]["categories"]
 best = bundle["metrics"]["Neural network"]
 
@@ -70,9 +84,9 @@ st.caption(
     "median for its type, using data from the Building Data Genome Project 2."
 )
 
-tab_dash, tab_models, tab_new, tab_lookup, tab_batch = st.tabs(
+tab_dash, tab_models, tab_new, tab_lookup, tab_batch, tab_uni = st.tabs(
     ["📊 Dashboard", "🧠 Model performance", "➕ Predict a new building",
-     "🔎 Look up a building", "📁 Batch prediction"]
+     "🔎 Look up a building", "📁 Batch prediction", "🎓 University Analysis"]
 )
 
 # ----------------------------------------------------------------------------
@@ -82,15 +96,25 @@ with tab_dash:
     sites = sorted(df["site"].unique())
     chosen = st.multiselect("Filter by site", sites, default=sites)
     view = df[df["site"].isin(chosen)]
+    uni_types = sorted(uni["sub_primaryspaceusage"].unique())
+    use_choice = st.selectbox(
+        "Filter by building type (sub_primaryspaceusage)",
+        ["All buildings", "All university buildings"] + uni_types)
+    if use_choice != "All buildings":
+        view = view[view.index.isin(uni.index)]
+        if use_choice != "All university buildings":
+            view = view[view["sub_primaryspaceusage"].str.strip() == use_choice]
     if view.empty:
-        st.info("Pick at least one site.")
+        st.info("No buildings match these filters. Pick at least one site.")
     else:
-        k1, k2, k3, k4 = st.columns(4)
+        k1, k2, k3, k4, k5 = st.columns(5)
         k1.metric("Buildings", f"{len(view):,}")
         k2.metric("Sites", view["site"].nunique())
         k3.metric("Labeled efficient", f"{view['isEfficient'].mean():.0%}")
         k4.metric("Median source EUI",
                   f"{view.loc[view['source_eui_est'] > 0, 'source_eui_est'].median():.1f}")
+
+        k5.metric("University buildings", f"{int(view.index.isin(uni.index).sum()):,}")
 
         c1, c2 = st.columns(2)
         with c1:
@@ -193,6 +217,27 @@ with tab_lookup:
         )
     with c2:
         show_probabilities(probs_for(row))
+
+    st.subheader("Carbon footprint and cost (per year)")
+    foot = core.calculate_carbon_and_cost(r)
+
+    def fmt(value, digits=0):
+        return "n/a" if pd.isna(value) else f"{value:,.{digits}f}"
+
+    for title, prefix, kwh_key in [
+        ("Source energy (source EUI × area)", "annual", "annual_kwh"),
+        ("Metered electricity only (estimate)", "metered", "metered_electricity_kwh"),
+    ]:
+        st.markdown(f"**{title}**")
+        f1, f2, f3 = st.columns(3)
+        f1.metric("Energy (kWh)", fmt(foot[kwh_key]))
+        f2.metric("CO₂ (tonnes)", fmt(foot[f"{prefix}_co2_tons"], 1))
+        f3.metric("Cost (SAR)", fmt(foot[f"{prefix}_cost_sar"]))
+
+    if row.index[0] in uni.index:
+        st.subheader("التوصيات")
+        show_recommendations(uni.loc[row.index[0]], uni_medians)
+
     with st.expander("Model inputs for this building"):
         details = row[core.INPUT_COLS].T.reset_index()
         details.columns = ["field", "value"]
@@ -223,3 +268,48 @@ with tab_batch:
         st.dataframe(result, hide_index=True)
         st.download_button("Download predictions", result.to_csv(index=False),
                            "predictions.csv", "text/csv", type="primary")
+
+# ----------------------------------------------------------------------------
+# University analysis
+# ----------------------------------------------------------------------------
+with tab_uni:
+    if uni.empty:
+        st.info("There are no university buildings in this dataset.")
+    else:
+        bad = uni[uni["anomaly_label"] == "Anomaly"]
+        k1, k2, k3 = st.columns(3)
+        k1.metric("University buildings", f"{len(uni):,}")
+        k2.metric("Anomalous buildings", f"{len(bad):,}")
+        k3.metric("Average source EUI",
+                  f"{uni.loc[uni['source_eui_est'] > 0, 'source_eui_est'].mean():.1f}")
+        unscored = int(uni["anomaly_score"].isna().sum())
+        if unscored:
+            st.caption(f"{unscored} buildings have no usable electricity data and were "
+                       "not scored.")
+
+        st.subheader("Anomaly detection")
+        st.pyplot(core.fig_anomaly_scatter(uni))
+
+        st.subheader("Seasonal patterns")
+        st.pyplot(core.fig_seasonal_patterns(uni))
+        st.markdown(core.seasonal_insights(uni))
+        with st.expander("Median and IQR by building type and season"):
+            st.dataframe(core.seasonal_stats(uni).round(2), hide_index=True)
+
+        st.subheader("Anomalous buildings and recommendations")
+        table = core.get_anomaly_table(uni)
+        st.dataframe(table, hide_index=True)
+        st.download_button("Download anomalies as CSV",
+                           table.to_csv(index=False).encode("utf-8-sig"),
+                           "anomalies.csv", "text/csv")
+
+        st.subheader("Recommendations for one building")
+        ordered = uni.sort_values("anomaly_score", ascending=False)
+        pick = st.selectbox("University building (most unusual first)",
+                            ordered["building_id"].tolist())
+        chosen_row = uni[uni["building_id"] == pick].iloc[0]
+        st.markdown(f"**Type:** {chosen_row['sub_primaryspaceusage']}  ·  "
+                    f"**Status:** {chosen_row['anomaly_label']}")
+        if chosen_row["anomaly_reason"]:
+            st.warning(chosen_row["anomaly_reason"])
+        show_recommendations(chosen_row, uni_medians)
